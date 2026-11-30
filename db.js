@@ -28,4 +28,9 @@ db.exec(`
   ) WITHOUT ROWID;
 `);
 
+// Added later: archived rows (from Archive.mdb) and the time the first full upload finished.
+const has = (t, c) => db.prepare(`PRAGMA table_info(${t})`).all().some((x) => x.name === c);
+if (!has('records', 'archived')) db.exec('ALTER TABLE records ADD COLUMN archived INTEGER NOT NULL DEFAULT 0');
+if (!has('shops', 'ready_at')) db.exec('ALTER TABLE shops ADD COLUMN ready_at TEXT');
+
 module.exports = db;
