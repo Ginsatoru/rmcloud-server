@@ -123,6 +123,7 @@ app.post('/api/sync/batch', auth, (req, res) => {
   if (!Array.isArray(changes) || changes.length === 0 || changes.length > 500 || !changes.every(valid))
     return res.status(400).json({ error: 'Invalid batch' });
   const remaps = applyBatch(req.shop.id, req.device, changes, req.body.maxIds || {});
+  notify(req.shop.id);
   res.json({ accepted: changes.length, remaps });
 });
 
@@ -140,18 +141,42 @@ app.post('/api/sync/remaps/ack', auth, (req, res) => {
   res.json({ ok: true });
 });
 
+// Requests waiting for a shop's next change (long polling), woken as soon as any device uploads.
+const waiters = new Map();
+function notify(shopId) {
+  const set = waiters.get(shopId);
+  if (!set) return;
+  waiters.delete(shopId);
+  for (const wake of set) wake();
+}
+
 // Download feed: changes made by the other devices since the given point (deletes included), oldest first.
+// With wait=N (up to 25 s) and nothing new, the request is held open until another device uploads, then answered at once.
 const feed = db.prepare(`SELECT tbl, key, data, deleted, seq FROM records
   WHERE shop_id = ? AND seq > ? AND seq <= ? AND (changed_by IS NULL OR changed_by <> ?) ORDER BY seq LIMIT ?`);
 app.get('/api/sync/changes', auth, (req, res) => {
   const since = Math.max(parseInt(req.query.since, 10) || 0, 0);
   const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 500, 1), 1000);
-  const latest = db.prepare('SELECT seq FROM shops WHERE id = ?').get(req.shop.id).seq;
-  const rows = feed.all(req.shop.id, since, latest, req.device, limit);
-  res.json({
-    changes: rows.map((r) => ({ table: r.tbl, key: r.key, deleted: !!r.deleted, data: r.deleted ? null : JSON.parse(r.data), seq: r.seq })),
-    next: rows.length === limit ? rows[rows.length - 1].seq : latest
-  });
+  const deadline = Date.now() + Math.min(Math.max(parseInt(req.query.wait, 10) || 0, 0), 25) * 1000;
+  const answer = () => {
+    if (res.writableEnded || res.destroyed) return;
+    const latest = db.prepare('SELECT seq FROM shops WHERE id = ?').get(req.shop.id).seq;
+    const rows = feed.all(req.shop.id, since, latest, req.device, limit);
+    if (rows.length === 0 && Date.now() < deadline) {
+      if (!waiters.has(req.shop.id)) waiters.set(req.shop.id, new Set());
+      const set = waiters.get(req.shop.id);
+      const timer = setTimeout(() => { set.delete(wake); answer(); }, deadline - Date.now());
+      const wake = () => { clearTimeout(timer); answer(); };
+      set.add(wake);
+      res.on('close', () => { clearTimeout(timer); set.delete(wake); });
+      return;
+    }
+    res.json({
+      changes: rows.map((r) => ({ table: r.tbl, key: r.key, deleted: !!r.deleted, data: r.deleted ? null : JSON.parse(r.data), seq: r.seq })),
+      next: rows.length === limit ? rows[rows.length - 1].seq : latest
+    });
+  };
+  answer();
 });
 
 // Links between tables, for repointing ids on the agent side.
